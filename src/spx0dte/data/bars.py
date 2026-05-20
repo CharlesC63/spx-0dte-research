@@ -1,12 +1,11 @@
-"""SPY/SPX bar loader.
+"""SPX/SPY bar loader.
 
-Two paths:
-  1. load_parquet_bars() — read ThetaData-derived parquets pushed from your Mac
-     (preferred for full May-2022→today AFML backtest)
-  2. load_spy_bars() — yfinance fallback for quick sanity checks (60d cap)
-
-The ThetaData pull script lives at scripts/mac_pull_thetadata.py — run it on
-your Mac where the terminal is on localhost:25503, then push parquet here.
+Three paths, in order of preference for the AFML backtest:
+  1. load_spx_from_chain() — reconstruct SPX intraday bars from 0DTE
+     option chain via put-call parity (uses parquets pulled by
+     scripts/pull_thetadata_chain.py — preferred path)
+  2. load_parquet_bars() — read pre-built parquets if any are pushed in
+  3. load_spy_bars() — yfinance fallback for quick sanity checks (60d cap)
 """
 from __future__ import annotations
 
@@ -17,6 +16,31 @@ from typing import Optional
 import pandas as pd
 
 CACHE_DIR = Path(__file__).resolve().parents[3] / "data" / "raw"
+CHAIN_DIR = CACHE_DIR / "chain"
+
+
+def load_spx_from_chain(
+    interval: str = "5min",
+    chain_dir: Optional[Path] = None,
+) -> pd.DataFrame:
+    """Reconstruct SPX intraday OHLC bars from 0DTE chain parquets.
+
+    Returns a UTC-indexed DataFrame with [open, high, low, close, k_atm,
+    parity_resid]. Note: no 'volume' column — synthetic-from-parity has no
+    direct volume analogue (downstream signals should use option-level volume).
+    """
+    from .chain import load_spx_bars_from_chain_dir
+
+    d = Path(chain_dir) if chain_dir else CHAIN_DIR
+    bars = load_spx_bars_from_chain_dir(d, resample_freq=interval)
+    # Standardize tz to UTC for consistency with rest of pipeline
+    if bars.index.tz is None:
+        # ThetaData v3 returns wall-clock ET
+        bars.index = bars.index.tz_localize("America/New_York").tz_convert("UTC")
+    else:
+        bars.index = bars.index.tz_convert("UTC")
+    bars.index.name = "timestamp"
+    return bars
 
 
 def load_parquet_bars(

@@ -46,16 +46,28 @@ def section(title: str) -> None:
 def run(days: int, ticker: str) -> dict:
     results: list[dict] = []
 
-    # 1. Load SPY bars
+    # 1. Load SPY/SPX bars
     section(f"1. Loading {ticker} 5m bars ({days}d)")
-    # Try ThetaData parquet first; fall back to yfinance for v1 sanity check
+    # Priority order:
+    #   a) SPX-from-chain (ThetaData option chain via put-call parity) — preferred
+    #   b) load_parquet_bars (pre-built parquets)
+    #   c) yfinance (60d max, 5m only)
+    bars = None
     try:
-        from spx0dte.data.bars import load_parquet_bars
-        bars = load_parquet_bars(symbol=ticker, interval="5m")
-        print(f"   [theta-parquet] loaded {len(bars)} bars")
-    except FileNotFoundError:
-        print("   [theta-parquet] not found, using yfinance fallback")
-        bars = load_spy_bars(interval="5m", days_back=days, ticker=ticker)
+        from spx0dte.data.bars import load_spx_from_chain, CHAIN_DIR
+        if any(CHAIN_DIR.glob("SPXW_*.parquet")):
+            bars = load_spx_from_chain(interval="5min")
+            print(f"   [chain-parity] reconstructed {len(bars)} SPX 5m bars from chain parquets")
+    except Exception as e:
+        print(f"   [chain-parity] skipped: {e}")
+    if bars is None or bars.empty:
+        try:
+            from spx0dte.data.bars import load_parquet_bars
+            bars = load_parquet_bars(symbol=ticker, interval="5m")
+            print(f"   [theta-parquet] loaded {len(bars)} bars")
+        except FileNotFoundError:
+            print("   [theta-parquet] not found, using yfinance fallback")
+            bars = load_spy_bars(interval="5m", days_back=days, ticker=ticker)
     print(f"   loaded {len(bars)} bars, {bars.index.min()} → {bars.index.max()}")
     bars_et = regular_hours_only(to_et(bars))
     price_5m = bars_et["close"]
