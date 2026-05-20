@@ -132,6 +132,46 @@ def resample_quotes_to_bars(q: pd.DataFrame, freq: str = "30s") -> pd.DataFrame:
 
 # ───────────────────────── Per-day pull ─────────────────────────
 
+def discover_atm_via_eod(symbol: str, expiration: str,
+                        strikes: pd.Series, probe_n: int = 8) -> float:
+    """
+    Find the true ATM strike by probing EOD on a sparse subset of strikes.
+    For each (K, C, P) we compute synthetic SPX = C_mid - P_mid + K (parity).
+    The true SPX is the *median* of those synthetics (robust to one bad probe).
+
+    We probe `probe_n` evenly-spaced strikes across the whole list, then return
+    the strike closest to the implied SPX.
+    """
+    if len(strikes) <= probe_n:
+        probes = strikes.tolist()
+    else:
+        # Evenly-spaced indices
+        idx = [int(i) for i in pd.Series(range(len(strikes))).quantile(
+            [i / (probe_n - 1) for i in range(probe_n)]).tolist()]
+        probes = strikes.iloc[idx].tolist()
+
+    synths = []
+    for k in probes:
+        try:
+            c = get_eod(symbol, expiration, k, "C")
+            p = get_eod(symbol, expiration, k, "P")
+            if c.empty or p.empty:
+                continue
+            c_mid = (c["bid"].iloc[0] + c["ask"].iloc[0]) / 2.0
+            p_mid = (p["bid"].iloc[0] + p["ask"].iloc[0]) / 2.0
+            if c_mid > 0 and p_mid > 0:
+                synths.append(c_mid - p_mid + k)
+        except Exception:
+            pass
+
+    if not synths:
+        # Fallback: middle of strike list
+        return float(strikes.median())
+    spx_est = float(pd.Series(synths).median())
+    # Round to nearest strike in available list
+    return float(strikes.iloc[(strikes - spx_est).abs().argmin()])
+
+
 def pull_one_day(exp_date: date, strike_band: float = 50.0,
                  anchor_strike: float | None = None,
                  freq: str = "30s") -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -139,7 +179,8 @@ def pull_one_day(exp_date: date, strike_band: float = 50.0,
     Pull full ATM ± strike_band band for a 0DTE expiration.
     Returns (chain_bars_df, eod_df).
 
-    anchor_strike: center of the ATM band. If None, uses the median of available strikes.
+    anchor_strike: center of the ATM band. If None, discovers true ATM via
+    sparse EOD probing + put-call parity.
     """
     exp_str = exp_date.strftime("%Y%m%d")
     print(f"\n[{exp_str}] Loading strikes …")
@@ -151,9 +192,8 @@ def pull_one_day(exp_date: date, strike_band: float = 50.0,
 
     # Pick ATM center
     if anchor_strike is None:
-        # Use median of the middle 50% of strikes as anchor (avoids tail strikes)
-        q25, q75 = strikes.quantile(0.25), strikes.quantile(0.75)
-        anchor_strike = strikes[(strikes >= q25) & (strikes <= q75)].median()
+        anchor_strike = discover_atm_via_eod("SPXW", exp_str, strikes)
+        print(f"[{exp_str}] discovered ATM ≈ {anchor_strike:.0f}")
 
     lo, hi = anchor_strike - strike_band, anchor_strike + strike_band
     keep = strikes[(strikes >= lo) & (strikes <= hi)].tolist()
